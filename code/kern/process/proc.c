@@ -82,9 +82,53 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
-//lab4 请补充你在lab4中的代码
+//lab4 restored kernel-thread declarations
+static struct proc_struct *alloc_proc(void);
+static int init_main(void *arg);
+void cpu_idle(void)
+{
+    while (1)
+    {
+        if (current->need_resched)
+        {
+            schedule();
+        }
+    }
+}
+
+void proc_run(struct proc_struct *proc)
+{
+    if (proc != current)
+    {
+        bool intr_flag;
+        local_intr_save(intr_flag);
+        struct proc_struct *prev = current;
+        current = proc;
+        write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
+                       (proc->pgdir >> RISCV_PGSHIFT));
+        flush_tlb();
+        switch_to(&prev->context, &proc->context);
+        local_intr_restore(intr_flag);
+    }
+}
 
 //lab5 function2 YOUR CODE update alloc_proc
+// Restored Lab4 baseline; memset also initializes the added PCB fields.
+static struct proc_struct *
+alloc_proc(void)
+{
+    struct proc_struct *proc = kmalloc(sizeof(*proc));
+    if (proc != NULL)
+    {
+        memset(proc, 0, sizeof(*proc));
+        proc->state = PROC_UNINIT;
+        proc->pid = -1;
+        proc->pgdir = boot_pgdir_pa;
+        list_init(&proc->list_link);
+        list_init(&proc->hash_link);
+    }
+    return proc;
+}
 
 
 // set_proc_name - set the name of proc
@@ -229,6 +273,27 @@ find_proc(int pid)
 }
 
 //lab5 function2 YOUR CODE update kernel_thread
+// Restored kernel-thread baseline.
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+{
+    struct trapframe tf;
+    // 系统启动初期没有可复制的父进程，用 memset 构造一个干净的中断帧模板
+    memset(&tf, 0, sizeof(struct trapframe));
+
+    // s0 存放线程入口，s1 存放参数（见 kernel_thread_entry）
+    tf.gpr.s0 = (uintptr_t)fn;
+    tf.gpr.s1 = (uintptr_t)arg;
+
+    // 新线程第一次 sret 后应回到 S 态执行 kernel_thread_entry：
+    //   SPP = 1  → 返回后处于内核态
+    //   SPIE = 1 → sret 之后重新开中断
+    //   SIE  = 0 → 当前这段构造代码里先关中断，切换过去后再打开
+    tf.status = (read_csr(sstatus) & ~SSTATUS_SIE) | SSTATUS_SPP | SSTATUS_SPIE;
+    tf.epc = (uintptr_t)kernel_thread_entry;
+
+    // 交给 do_fork 去完成 PCB、内核栈、登记等工作
+    return do_fork(clone_flags, 0, &tf);
+}
 
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
@@ -275,6 +340,16 @@ put_pgdir(struct mm_struct *mm)
 }
 
 //lab5 function3 YOUR CODE update copy_mm
+// Kernel-thread baseline; user address-space copying remains a Lab5 task.
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    assert(current->mm == NULL);
+    /* do nothing in this project */
+    (void)clone_flags;
+    (void)proc;
+    return 0;
+}
 
 
 
@@ -282,9 +357,126 @@ put_pgdir(struct mm_struct *mm)
 
 
 //lab5 function3 YOUR CODE
+// Restored kernel-thread creation baseline.
+static void
+copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
+{
+    // 中断帧放在内核栈的最顶端（栈向下增长，不会覆盖栈上其它数据）
+    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE - sizeof(struct trapframe));
+    // 复制中断帧模板，随后修正其中几个只属于新线程的字段
+    *(proc->tf) = *tf;
+
+    // a0 存放返回值：子线程从 fork 返回 0
+    proc->tf->gpr.a0 = 0;
+    // 首次运行时的内核栈：RESTORE_ALL 会以 sp 为基准恢复现场
+    proc->tf->gpr.sp = (esp == 0) ? (uintptr_t)proc->tf : esp;
+
+    // 上下文切换后先回到 forkret，由它取出 tf 走中断返回的恢复链路
+    proc->context.ra = (uintptr_t)forkret;
+    proc->context.sp = (uintptr_t)(proc->tf);
+}
+
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    int ret = -E_NO_FREE_PROC;
+    struct proc_struct *proc;
+    bool intr_flag;
+
+    // 进程数超过上限，直接失败
+    if (nr_process >= MAX_PROCESS)
+    {
+        goto fork_out;
+    }
+    ret = -E_NO_MEM;
+
+    // 1. 分配并初始化进程控制块
+    if ((proc = alloc_proc()) == NULL)
+    {
+        goto fork_out;
+    }
+    // 子线程的父进程就是当前线程
+    proc->parent = current;
+
+    // 2. 分配内核栈（KSTACKPAGE 个连续物理页）
+    if (setup_kstack(proc) != 0)
+    {
+        goto bad_fork_cleanup_proc;
+    }
+
+    // 3. 处理内存管理信息：本实验的内核线程共享内核地址空间
+    if (copy_mm(clone_flags, proc) != 0)
+    {
+        goto bad_fork_cleanup_kstack;
+    }
+    // 内核线程都跑在同一张内核页表上，切换时 satp 直接指向 boot_pgdir_pa
+    proc->pgdir = boot_pgdir_pa;
+
+    // 4. 布置中断帧和首次运行上下文
+    copy_thread(proc, stack, tf);
+
+    // 5. 分配 pid，并挂入线性链表和哈希表（这几步必须原子完成）
+    local_intr_save(intr_flag);
+    {
+        proc->pid = get_pid();
+        hash_proc(proc);
+        set_links(proc);
+    }
+    local_intr_restore(intr_flag);
+
+    // 6. 新线程进入就绪态，等待调度
+    wakeup_proc(proc);
+
+    // 7. 返回新线程的 pid
+    ret = proc->pid;
+
+fork_out:
+    return ret;
+
+// 失败路径：按"后申请的先释放"的顺序回收资源
+bad_fork_cleanup_kstack:
+    put_kstack(proc);
+bad_fork_cleanup_proc:
+    kfree(proc);
+    goto fork_out;
+}
 
 
-//lab5 function4 YOUR CODE
+//lab5 function4 2411259
+int do_yield(void)
+{
+    // 请求调度，在返回用户态前处理。
+    current->need_resched = 1;
+    return 0;
+}
+
+int do_kill(int pid)
+{
+    bool intr_flag;
+    int ret = -E_INVAL;
+    // 关闭本 CPU 中断，保护进程状态更新。
+    local_intr_save(intr_flag);
+    struct proc_struct *proc = find_proc(pid);
+    if (proc != NULL && proc != idleproc && proc != initproc &&
+        proc->state != PROC_ZOMBIE)
+    {
+        if (proc->flags & PF_EXITING)
+            ret = -E_KILLED;
+        else
+        {
+            // 设置退出标记，由目标进程后续处理。
+            proc->flags |= PF_EXITING;
+            // 唤醒处于可中断等待中的目标进程。
+            if (proc->wait_state & WT_INTERRUPTED)
+                wakeup_proc(proc);
+            ret = 0;
+        }
+    }
+    // 恢复原来的中断状态。
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+//lab5 function4 YOUR CODE: do_exit remains to be implemented.
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
@@ -309,6 +501,40 @@ put_pgdir(struct mm_struct *mm)
 
 
 //lab5 function2 YOUR CODE
+// Restored Lab4 startup; replace init_main with the Lab5 user startup chain.
+static int
+init_main(void *arg)
+{
+    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
+    cprintf("To U: \"%s\".\n", (const char *)arg);
+    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+    return 0;
+}
+
+void proc_init(void)
+{
+    list_init(&proc_list);
+    for (size_t i = 0; i < HASH_LIST_SIZE; i++)
+    {
+        list_init(&hash_list[i]);
+    }
+
+    idleproc = alloc_proc();
+    assert(idleproc != NULL);
+    idleproc->pid = 0;
+    idleproc->state = PROC_RUNNABLE;
+    idleproc->kstack = (uintptr_t)bootstack;
+    idleproc->need_resched = 1;
+    set_proc_name(idleproc, "idle");
+    current = idleproc;
+    nr_process = 1;
+
+    int pid = kernel_thread(init_main, "Hello world!!", 0);
+    assert(pid > 0);
+    initproc = find_proc(pid);
+    assert(initproc != NULL);
+    set_proc_name(initproc, "init");
+}
 
 
 

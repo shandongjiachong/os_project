@@ -95,9 +95,63 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab3 请补充你在lab3中的代码
+//lab3 restored timer handling
+void interrupt_handler(struct trapframe *tf)
+{
+    uintptr_t cause = tf->cause & ~((uintptr_t)1 << (__riscv_xlen - 1));
+    switch (cause)
+    {
+    case IRQ_S_TIMER:
+        clock_set_next_event();
+        ++ticks;
+        if (ticks % TICK_NUM == 0)
+        {
+            print_ticks();
+            if (current != NULL)
+                current->need_resched = 1;
+        }
+        break;
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    default:
+        print_trapframe(tf);
+        break;
+    }
+}
 
-//lab5 function1 YOUR CODE update exception_handler
+//lab5 function1 2411259
+void exception_handler(struct trapframe *tf)
+{
+    if (tf->cause == CAUSE_USER_ECALL)
+    {
+        // 跳过当前 ecall，返回后继续执行下一条指令。
+        tf->epc += 4;
+        syscall();
+        return;
+    }
+    if (!trap_in_kernel(tf))
+    {
+        print_trapframe(tf);
+        // 用户程序发生其他异常时，请求终止当前进程。
+        do_exit(-E_KILLED);
+        return;
+    }
+    if (tf->cause == CAUSE_ILLEGAL_INSTRUCTION || tf->cause == CAUSE_BREAKPOINT)
+    {
+        cprintf("%s at 0x%016lx\n",
+                tf->cause == CAUSE_BREAKPOINT ? "Breakpoint" : "Illegal instruction",
+                (unsigned long)tf->epc);
+        uint16_t instruction = *(const volatile uint16_t *)tf->epc;
+        tf->epc += (instruction & 3) == 3 ? 4 : 2;
+        return;
+    }
+    print_trapframe(tf);
+    panic("unhandled kernel exception");
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)
