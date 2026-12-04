@@ -1,0 +1,52 @@
+Lab 5 hello / getpid. Module C branch with temporary A/B test dependencies in WSL.
+Guest and host were both observed with GDB. QEMU 4.1.1 debug build.
+
+Breakpoint 1 at 0x37c4f0: file /home/ubuntu/.local/opt/oslab-qemu-4.1.1/qemu-4.1.1/target/riscv/cpu_helper.c, line 504.
+Breakpoint 2 at 0x37b720: file /home/ubuntu/.local/opt/oslab-qemu-4.1.1/qemu-4.1.1/target/riscv/op_helper.c, line 75.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+[New Thread 0x7ffff77ff640 (LWP 764)]
+[New Thread 0x7ffff4dff640 (LWP 766)]
+[New Thread 0x7fffeffff640 (LWP 767)]
+[Switching to Thread 0x7fffeffff640 (LWP 767)]
+[host ecall] pc=0x8000a0 priv=0 cause=8 stvec=0xffffffffc0200c4c medeleg=0xb109 a0=18
+#0  riscv_cpu_do_interrupt (cs=0x5555562fe5a0) at /home/ubuntu/.local/opt/oslab-qemu-4.1.1/qemu-4.1.1/target/riscv/cpu_helper.c:504
+#1  0x000055555586fe13 in cpu_handle_exception (ret=<synthetic pointer>, cpu=0x5555562fe5a0) at /home/ubuntu/.local/opt/oslab-qemu-4.1.1/qemu-4.1.1/accel/tcg/cpu-exec.c:506
+#2  cpu_exec (cpu=cpu@entry=0x5555562fe5a0) at /home/ubuntu/.local/opt/oslab-qemu-4.1.1/qemu-4.1.1/accel/tcg/cpu-exec.c:712
+[host sret] pc=0xffffffffc0200d12 priv=1 sepc=0x8000a4 scause=8 sstatus=0x40020 SPP=0 SPIE=1 a0=2
+#0  helper_sret (env=0x555556306fb0, cpu_pc_deb=18446744072637910290) at /home/ubuntu/.local/opt/oslab-qemu-4.1.1/qemu-4.1.1/target/riscv/op_helper.c:75
+#1  0x00007ffff4e0444f in code_gen_buffer ()
+#2  0x000055555586f3e7 in cpu_tb_exec (cpu=cpu@entry=0x5555562fe5a0, itb=0x7ffff4e03c80 <code_gen_buffer+15443>) at /home/ubuntu/.local/opt/oslab-qemu-4.1.1/qemu-4.1.1/accel/tcg/cpu-exec.c:173
+[Thread 0x7ffff4dff640 (LWP 766) exited]
+[Thread 0x7ffff77ff640 (LWP 764) exited]
+[Thread 0x7ffff7b97b00 (LWP 699) exited]
+[Thread 0x7fffeffff640 (LWP 767) exited]
+[New process 699]
+[Inferior 1 (process 699) exited normally]
+
+add symbol table from file "/home/ubuntu/lab5-c-integration-pzth8434/lab5_new/obj/__user_hello.out"
+0x0000000000001000 in ?? ()
+Hardware assisted breakpoint 1 at 0x8000a0: file user/libs/syscall.c, line 19.
+
+Breakpoint 1, 0x00000000008000a0 in syscall (num=num@entry=18) at user/libs/syscall.c:19
+19	    asm volatile (
+[guest before getpid ecall] pc=0x8000a0 a0=18
+=> 0x8000a0 <syscall+46>:	ecall
+Hardware assisted breakpoint 2 at 0x8000a4: file user/libs/syscall.c, line 19.
+
+Breakpoint 2, 0x00000000008000a4 in syscall (num=2, num@entry=18) at user/libs/syscall.c:19
+19	    asm volatile (
+[guest after getpid sret] pc=0x8000a4 a0=2
+=> 0x8000a4 <syscall+50>:	sd	a0,28(sp)
+[Inferior 1 (process 1) detached]
+
+TCG excerpts
+0x00000000008000a0:  00000073          ecall
+ movi_i64 pc,$0x8000a0
+ movi_i32 tmp0,$0x8
+call raise_exception,$0x8,$0,env,tmp0
+
+0xffffffffc0200d12:  10200073          sret
+ ---- ffffffffc0200d12
+ movi_i64 pc,$0xffffffffc0200d12
+call sret,$0x0,$1,pc,env,pc

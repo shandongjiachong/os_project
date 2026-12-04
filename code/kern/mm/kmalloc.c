@@ -205,6 +205,19 @@ kmalloc_init(void)
 	cprintf("kmalloc_init() succeeded!\n");
 }
 
+/* Free space retained in the small-object allocator, excluding its sentinel. */
+size_t
+kmalloc_free_bytes(void)
+{
+    size_t bytes = 0;
+    unsigned long flags;
+    spin_lock_irqsave(&slob_lock, flags);
+    for (slob_t *block = arena.next; block != &arena; block = block->next)
+        bytes += block->units * SLOB_UNIT;
+    spin_unlock_irqrestore(&slob_lock, flags);
+    return bytes;
+}
+
 size_t
 slob_allocated(void)
 {
