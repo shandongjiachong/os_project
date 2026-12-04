@@ -81,6 +81,8 @@ static int nr_process = 0;
 void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
+// 中断通用返回路径（kern/trap/trapentry.S），以 sp 指向的 trapframe 为现场恢复并 sret
+void __trapret(void);
 
 //lab4 restored kernel-thread declarations
 static struct proc_struct *alloc_proc(void);
@@ -112,8 +114,9 @@ void proc_run(struct proc_struct *proc)
     }
 }
 
-//lab5 function2 YOUR CODE update alloc_proc
-// Restored Lab4 baseline; memset also initializes the added PCB fields.
+//lab5 function2 2413551-李睿
+// memset 已把 mm/tf/parent/flags/exit_code/wait_state/cptr/yptr/optr/context 全部清零，
+// 这里只需要补齐几个语义上不能为 0 的字段。
 static struct proc_struct *
 alloc_proc(void)
 {
@@ -272,8 +275,7 @@ find_proc(int pid)
     return NULL;
 }
 
-//lab5 function2 YOUR CODE update kernel_thread
-// Restored kernel-thread baseline.
+//lab5 function2 2413551-李睿
 int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
 {
     struct trapframe tf;
@@ -353,7 +355,252 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2413551-李睿
+// load_icode - 把 ELF 镜像装载进当前进程新建的用户地址空间
+static int
+load_icode(unsigned char *binary, size_t size)
+{
+    if (current->mm != NULL)
+    {
+        panic("load_icode: current->mm must be empty.\n");
+    }
+    if (binary == NULL || size < sizeof(struct elfhdr))
+    {
+        return -E_INVAL;
+    }
+
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm;
+    struct Page *page = NULL;
+    struct elfhdr *elf = (struct elfhdr *)binary;
+    struct proghdr *ph, *ph_end;
+    uint32_t vm_flags, perm;
+
+    // 1. 新建 mm_struct 与独立的用户页目录。
+    //    setup_pgdir 会把内核页目录整页复制过来，保证新页表里内核映射依然有效。
+    if ((mm = mm_create()) == NULL)
+    {
+        goto bad_mm;
+    }
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_pgdir_cleanup_mm;
+    }
+
+    // 2. 校验 ELF 头与程序头表是否落在镜像范围内
+    if (elf->e_magic != ELF_MAGIC || elf->e_phnum == 0)
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+    if (elf->e_phoff + (uint64_t)elf->e_phnum * sizeof(struct proghdr) > size)
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+
+    // 3. 逐段装载 PT_LOAD 段
+    ph = (struct proghdr *)(binary + elf->e_phoff);
+    ph_end = ph + elf->e_phnum;
+    for (; ph < ph_end; ph++)
+    {
+        if (ph->p_type != ELF_PT_LOAD || ph->p_memsz == 0)
+        {
+            continue;
+        }
+        if (ph->p_filesz > ph->p_memsz ||
+            ph->p_offset + ph->p_filesz > size ||
+            !USER_ACCESS(ph->p_va, ph->p_va + ph->p_memsz))
+        {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+
+        // 段权限由 ELF 的 p_flags 决定，同时必须带上用户可访问位
+        vm_flags = 0;
+        perm = PTE_U | PTE_V;
+        if (ph->p_flags & ELF_PF_R)
+        {
+            vm_flags |= VM_READ;
+            perm |= PTE_R;
+        }
+        if (ph->p_flags & ELF_PF_W)
+        {
+            vm_flags |= VM_WRITE;
+            perm |= PTE_W | PTE_R;
+        }
+        if (ph->p_flags & ELF_PF_X)
+        {
+            vm_flags |= VM_EXEC;
+            perm |= PTE_X;
+        }
+
+        // 先登记 vma，再按页建立映射
+        if ((ret = mm_map(mm, ph->p_va, ph->p_memsz, vm_flags, NULL)) != 0)
+        {
+            goto bad_cleanup_mmap;
+        }
+        ret = -E_NO_MEM;
+
+        uintptr_t start = ph->p_va;
+        uintptr_t la = ROUNDDOWN(start, PGSIZE);
+        uintptr_t end = ph->p_va + ph->p_filesz;
+
+        // 3.1 文件中有内容的页：分配物理页并复制数据
+        while (start < end)
+        {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL)
+            {
+                goto bad_cleanup_mmap;
+            }
+            uintptr_t off = start - la;
+            size_t n = PGSIZE - off;
+            la += PGSIZE;
+            if (end < la)
+            {
+                n -= la - end;
+            }
+            memcpy((char *)page2kva(page) + off,
+                   binary + ph->p_offset + (start - ph->p_va), n);
+            start += n;
+        }
+
+        // 3.2 文件中没有内容的 bss（p_memsz - p_filesz）：清零
+        end = ph->p_va + ph->p_memsz;
+        if (start < la)
+        {
+            // p_filesz == p_memsz，没有 bss 需要处理
+            if (start == end)
+            {
+                continue;
+            }
+            uintptr_t off = start - (la - PGSIZE);
+            size_t n = PGSIZE - off;
+            if (end < la)
+            {
+                n -= la - end;
+            }
+            memset((char *)page2kva(page) + off, 0, n);
+            start += n;
+        }
+        while (start < end)
+        {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL)
+            {
+                goto bad_cleanup_mmap;
+            }
+            la += PGSIZE;
+            size_t n = PGSIZE;
+            if (end < la)
+            {
+                n -= la - end;
+            }
+            memset((char *)page2kva(page), 0, n);
+            start += n;
+        }
+    }
+
+    // 4. 建立用户栈：vma 覆盖 [USTACKTOP - USTACKSIZE, USTACKTOP)
+    vm_flags = VM_READ | VM_WRITE | VM_STACK;
+    if ((ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE, vm_flags, NULL)) != 0)
+    {
+        goto bad_cleanup_mmap;
+    }
+    ret = -E_NO_MEM;
+    for (uintptr_t la = USTACKTOP - USTACKSIZE; la < USTACKTOP; la += PGSIZE)
+    {
+        if ((page = pgdir_alloc_page(mm->pgdir, la, PTE_USER)) == NULL)
+        {
+            goto bad_cleanup_mmap;
+        }
+    }
+
+    // 5. 让当前进程真正使用新地址空间。
+    //    注意：mm->pgdir 是内核虚拟地址，proc->pgdir 与 satp 需要的是物理地址。
+    set_mm_count(mm, 1);
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    lsatp(PADDR(mm->pgdir));
+    flush_tlb();
+
+    // 6. 构造返回用户态所需的 trapframe：入口地址、用户栈顶、sret 后的特权级
+    struct trapframe *tf = current->tf;
+    memset(tf, 0, sizeof(struct trapframe));
+    tf->epc = elf->e_entry;
+    tf->gpr.sp = USTACKTOP;
+    tf->status = (read_csr(sstatus) & ~SSTATUS_SPP & ~SSTATUS_SIE) | SSTATUS_SPIE;
+    return 0;
+
+bad_cleanup_mmap:
+    exit_mmap(mm);
+bad_elf_cleanup_pgdir:
+    put_pgdir(mm);
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    return ret;
+}
+
+//lab5 function2 2413551-李睿
+// do_execve - 回收当前进程的旧地址空间并装载新的用户程序
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
+{
+    (void)len;
+    struct mm_struct *mm = current->mm;
+
+    // 1. 先彻底回收旧地址空间：切回内核页目录 -> 解除用户页映射 -> 释放页目录 -> 销毁 mm
+    if (mm != NULL)
+    {
+        current->pgdir = boot_pgdir_pa;
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+    }
+
+    // 2. 装载新程序；失败时进程已无可用映像，只能退出
+    int ret;
+    if ((ret = load_icode(binary, size)) != 0)
+    {
+        do_exit(ret);
+        panic("do_execve: do_exit failed.\n");
+    }
+
+    // 3. 更新进程名
+    set_proc_name(current, name);
+    return 0;
+}
+
+//lab5 function2 2413551-李睿
+// kernel_execve - 装载用户程序，并真正把执行流切换到用户态
+static int
+kernel_execve(const char *name, unsigned char *binary, size_t size)
+{
+    int ret;
+    if ((ret = do_execve(name, strlen(name), binary, size)) != 0)
+    {
+        return ret;
+    }
+
+    // do_execve 只准备好了 mm 和 trapframe，执行流仍停在 S 态。
+    // 这里以 current->tf 作为现场跳到通用异常返回路径：
+    // __trapret 按 tf->status 中的 SPP 恢复寄存器并 sret 到 U 态。
+    struct trapframe *tf = current->tf;
+    asm volatile(
+        "mv sp, %0\n\t"
+        "j  __trapret\n\t"
+        :
+        : "r"(tf)
+        : "memory");
+
+    return ret;
+}
 
 
 //lab5 function3 YOUR CODE
@@ -500,14 +747,122 @@ int do_kill(int pid)
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
-//lab5 function2 YOUR CODE
-// Restored Lab4 startup; replace init_main with the Lab5 user startup chain.
+//lab5 function2 2413551-李睿
+// user_main - 启动阶段的内核线程，负责把自己变成第一个用户进程
+static int
+user_main(void *arg)
+{
+    (void)arg;
+#ifdef TEST
+    KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    KERNEL_EXECVE(exit);
+#endif
+    panic("user_main: kernel_execve failed.\n");
+}
+
+//lab5 function2 2413551-李睿
+// init_main - 启动阶段的收尾控制点：创建 user_main 并等待所有用户进程退出
 static int
 init_main(void *arg)
 {
+    size_t nr_free_pages_store = nr_free_pages();
+    size_t kernel_allocated_store = kallocated();
+
     cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
     cprintf("To U: \"%s\".\n", (const char *)arg);
     cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+
+    int pid = kernel_thread(user_main, NULL, 0);
+    if (pid <= 0)
+    {
+        panic("create user_main failed.\n");
+    }
+
+    // 不断回收子进程，直到已经没有用户进程可以等待
+    while (do_wait(0, NULL) == 0)
+        ;
+
+    cprintf("all user-mode processes have quit.\n");
+    assert(initproc->cptr == NULL && initproc->yptr == NULL && initproc->optr == NULL);
+    assert(nr_process == 2);
+    assert(list_next(&proc_list) == &(initproc->list_link));
+    assert(list_prev(&proc_list) == &(initproc->list_link));
+    assert(nr_free_pages_store == nr_free_pages());
+    assert(kernel_allocated_store == kallocated());
+    cprintf("init check memory pass.\n");
+    return 0;
+}
+
+//lab5 function2 2413551-李睿
+// do_wait - 等待并回收一个僵尸子进程
+int do_wait(int pid, int *code_store)
+{
+    struct proc_struct *proc;
+    bool intr_flag, haskid;
+
+repeat:
+    haskid = 0;
+    if (pid != 0)
+    {
+        // 等待指定子进程
+        proc = find_proc(pid);
+        if (proc != NULL && proc->parent == current)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    else
+    {
+        // 等待任意一个子进程
+        for (proc = current->cptr; proc != NULL; proc = proc->optr)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+
+    if (haskid)
+    {
+        // 还有未退出的子进程：睡眠等待，被唤醒后重新扫描
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        schedule();
+        if (current->flags & PF_EXITING)
+        {
+            do_exit(-E_KILLED);
+        }
+        goto repeat;
+    }
+    return -E_BAD_PROC;
+
+found:
+    if (proc == idleproc || proc == initproc)
+    {
+        panic("do_wait: wait idleproc or initproc.\n");
+    }
+    if (code_store != NULL)
+    {
+        *code_store = proc->exit_code;
+    }
+    // 摘除僵尸子进程：哈希表 + 进程树 + 线性链表必须原子完成
+    local_intr_save(intr_flag);
+    {
+        unhash_proc(proc);
+        remove_links(proc);
+    }
+    local_intr_restore(intr_flag);
+
+    // 释放内核栈与 PCB
+    put_kstack(proc);
+    kfree(proc);
     return 0;
 }
 
