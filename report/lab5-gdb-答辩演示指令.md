@@ -2,6 +2,8 @@
 
 这份指令按本机 WSL 的路径编写。先演示评分和普通运行，再用 hello 的 getpid() 演示“用户态 ecall → 内核系统调用 → sret 返回用户态”。源码无需修改。
 
+**现场采用手动断点方式。** 按第一至四节完成基础测试、构建和连接，再选择下方的“现场精简版”；第五至八节保留详细过程供查阅。完整的逐行手动操作也可直接查看 [TXT 操作指导](./lab5-双GDB完整手动操作.txt)。
+
 **所有 bash 命令在 WSL 的 Bash 中执行。** 如果当前显示 PS D:\…>，先输入 wsl。代码路径为 /mnt/d/os/lab5_publish/code；宿主 QEMU 固定使用带调试符号的 4.1.1 版本。不要同时运行另一台占用 1234 端口的 QEMU。
 
 ## 一、基础实验：评分与运行
@@ -137,6 +139,103 @@ info registers pc a0
 0x00000073 是 ecall 的机器码。循环逐条执行到 ecall 之前，不执行 ecall 本身；它也适用于刚好已经停在 ecall 的情况。$resume 记录预期用户返回地址。disable 禁用已完成任务的断点，避免后续重复触发。
 
 预期当前指令为 ecall，a0 为 18（十六进制 0x12）。**截图 1：用户 ecall 指令、PC 与调用号。** 暂时不要继续终端 B。
+
+## 现场精简版：只展示四个画面
+
+本路线已在本机双 GDB 实测通过。接第四节：终端 B 已停在 getpid 的 ecall 前，$resume 和 $ubreak 已设置，用户断点已禁用；终端 A 仍在运行 QEMU。不要从详细版中途切换到本路线。
+
+### 画面 1：用户发起系统调用（终端 B）
+
+第四节末尾的 x/i $pc、info registers pc a0 已经显示这个画面。讲一句：
+
+> 当前在用户程序里，即将执行 ecall；a0=18，表示请求 getpid 系统调用。
+
+### 画面 2：QEMU 接收用户态异常（终端 A）
+
+终端 A 按 Ctrl+C，输入：
+
+```gdb
+break riscv_cpu_do_interrupt if cs->exception_index == 8 && ((RISCVCPU *)cs)->env.priv == 0 && ((RISCVCPU *)cs)->env.gpr[10] == 18
+set $ebreak = $bpnum
+continue
+```
+
+终端 B 输入一条：
+
+```gdb
+si
+```
+
+切到终端 A，断下后输入：
+
+```gdb
+set $qenv = &((RISCVCPU *)cs)->env
+set $qresume = $qenv->pc + 4
+p cs->exception_index
+p $qenv->priv
+p/x $qenv->pc
+```
+
+预期显示原因 8、priv=0、原用户 PC。讲一句：
+
+> QEMU 收到 U 态 ecall 异常，随后按 medeleg 委托给 S 态，保存 sepc、scause，跳到 stvec 指向的内核入口。
+
+仍在终端 A，把返回断点提前设置好并继续：
+
+```gdb
+disable $ebreak
+break helper_sret if env == $qenv && env->sepc == $qresume && env->scause == 8
+set $sbreak = $bpnum
+continue
+```
+
+### 画面 3：QEMU 准备执行 sret（终端 A）
+
+终端 B 的 si 完成后，输入：
+
+```gdb
+tbreak *$resume
+continue
+```
+
+tbreak 是一次性断点，设在预期用户返回地址。客体运行内核处理系统调用时，终端 A 会先停在 helper_sret；此时终端 B 等待，切回终端 A 输入：
+
+```gdb
+p env->priv
+p/x env->sepc
+p/d ((env->mstatus >> 8) & 1)
+p env->gpr[10]
+```
+
+预期 priv=1（S 态）、SPP=0（目标为 U 态）、sepc 为 ecall 地址加 4、a0 为 PID。讲一句：
+
+> 内核已经处理完 getpid，返回值在 a0。QEMU 正模拟 sret，按 SPP 返回 U 态，并从 sepc 继续执行。
+
+然后终端 A 输入：
+
+```gdb
+disable $sbreak
+continue
+```
+
+### 画面 4：用户收到返回值（终端 B）
+
+终端 B 会停在刚才设置的一次性断点，输入：
+
+```gdb
+x/i $pc
+info registers pc a0
+p $pc == $resume
+```
+
+预期位于用户 ecall 的下一条指令，a0 为 PID，地址比较结果为 1。讲一句：
+
+> 已返回用户程序，PC 越过了 ecall，a0 由调用号 18 变成了返回的 PID。
+
+**到此结束双 GDB 演示，按第九节退出即可。** TCG 只需口头补充：QEMU 先翻译客体指令，ecall 产生异常路径，sret 调用返回处理 helper；详细代码和调用栈放在报告。
+
+<details>
+<summary>第五至八节：展开查看详细调试过程，现场精简演示无需执行</summary>
 
 ## 五、观察 QEMU 如何处理 ecall
 
@@ -276,6 +375,8 @@ p $pc == $resume
 预期 PC 位于用户库 ecall 后的指令，a0 为 PID，最后一条表达式结果为 1。**截图 6：用户态返回地址正确、返回值正确。**
 
 两个 GDB 的 $resume/$qresume 属于各自会话，已经分别在前面保存；不能在另一个 GDB 中直接使用对方的变量。
+
+</details>
 
 ## 九、退出
 
