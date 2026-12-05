@@ -1,5 +1,64 @@
 # Lab 工程提示词汇总
 
+## 功能模块一：系统调用、用户态 Trap 返回与进程控制
+
+负责人：2411259-成钧翔。以下四段式提示词根据模块一的实际接口、实现和验证记录整理，可用于从已接入 Lab 2～4 基础功能的 Lab 5 代码起点重新完成该模块。
+
+### [PROMPT] 任务与边界
+
+请在当前 riscv64-ucore Lab 5 工程中实现“用户程序通过系统调用进入内核，再安全返回用户态”的完整模块，并提供用户进程让出 CPU、发出终止请求和查看页表的接口。直接修改工程文件，保留原有启动、物理内存、调度和中断基础逻辑。
+
+可修改范围仅限：
+
+1. `code/kern/syscall/syscall.c`：系统调用封装、分发表及 `syscall()`。
+2. `code/kern/trap/trap.c`：`exception_handler()` 的用户态系统调用/异常分支，以及 `trap()` 返回用户态前的退出与调度检查。
+3. `code/kern/trap/trapentry.S`：`RESTORE_ALL` 和回到用户态所需的 `sscratch` 约定；保持 `SAVE_ALL` 的 TrapFrame 布局。
+4. `code/kern/process/proc.c`：只补全 `do_yield()`、`do_kill()`。
+5. `code/kern/mm/pmm.c`：只补全 `print_pgdir()` 及该功能需要的文件内辅助函数。
+
+保留现有结构体、宏、公开接口签名和 `lab5 functionN` 标记；本模块负责的占位注释将 `YOUR CODE` 替换为 `2411259`。不实现或重写 `load_icode`、`do_execve`、`do_fork`、`do_wait`、`do_exit`、`copy_mm` 等其他模块的函数，不改测试断言，也不加入 COW Challenge。允许在上述文件中增加 `static` 辅助函数。
+
+交付时列出修改文件、关键控制流、验证命令和实际结果。A 模块可先通过独立测试夹具验证；完整 `make grade` 需待用户程序装载和进程复制/退出模块接入后再运行。遇到链接缺失时指出缺失依赖，不以修改其他模块来掩盖问题。
+
+### [RELY] 最小依赖
+
+- 调用号来自 `libs/unistd.h`：`SYS_exit=1`、`SYS_fork=2`、`SYS_wait=3`、`SYS_exec=4`、`SYS_yield=10`、`SYS_kill=12`、`SYS_getpid=18`、`SYS_putc=30`、`SYS_pgdir=31`。`libs/riscv.h` 定义 `CAUSE_USER_ECALL=8`；用户态执行 `ecall` 后，返回地址必须越过该 4 字节指令。
+- `struct trapframe` 含 `gpr`、`status`、`epc`、`tval`、`cause`。`gpr.a0` 是系统调用号及返回值，`gpr.a1`～`gpr.a5` 是参数，`gpr.sp` 是被打断时的栈指针。`current->tf` 指向当前 TrapFrame。
+- `struct proc_struct` 的相关字段为 `pid`、`mm`、`tf`、`flags`、`state`、`wait_state`、`need_resched`；可调用 `find_proc`、`wakeup_proc`、`schedule`。`PF_EXITING` 表示待退出，`WT_INTERRUPTED` 表示睡眠可被中断。`idleproc` 和 `initproc` 不可作为普通 kill 目标。
+- 已声明的进程接口为 `do_exit(int)`、`do_fork(uint32_t, uintptr_t, struct trapframe *)`、`do_wait(int, int *)`、`do_execve(const char *, size_t, unsigned char *, size_t)`、`do_yield(void)`、`do_kill(int)`。用户指针校验使用 `user_mem_check(mm, addr, len, write)`；错误码使用现有的 `-E_INVAL`、`-E_KILLED`。
+- `SAVE_ALL` 保存 32 个通用寄存器和 `sstatus/sepc/stval/scause`；`RESTORE_ALL` 必须按同一偏移恢复。`SSTATUS_SPP` 决定 `sret` 返回 U 态还是 S 态。`sscratch=0` 表示当前在内核栈；返回 U 态前应将下次 Trap 使用的内核栈指针放入 `sscratch`。
+- `print_pgdir()` 使用现有 Sv39 页表、`satp`、`PTE_V/R/W/X/U`、`PTE_ADDR`、`KADDR`、`PGSIZE`、`PGSHIFT` 和 `NPTEENTRY`。当前页表项只有有效位而无 R/W/X 位时是下级页表；有 R/W/X 位时是叶映射。
+
+以上名称以工程头文件为准；不得按其他 ucore 版本猜测寄存器约定或改动页表位定义。
+
+### [GUARANTEE] 对外交付
+
+| 位置 | 必须完成的接口或路径 | 对外约定 |
+| --- | --- | --- |
+| `kern/syscall/syscall.c` | `void syscall(void)` 及九个系统调用封装 | 调用号和参数来自当前 TrapFrame；返回值写回 `gpr.a0` |
+| `kern/trap/trap.c` | `void exception_handler(struct trapframe *tf)`、用户态 `trap()` 收尾 | 用户 `ecall` 分发；其他用户异常退出；返回前处理 `PF_EXITING`、`need_resched` |
+| `kern/trap/trapentry.S` | `RESTORE_ALL`、`__trapret` 的 `sret` 路径 | 恢复寄存器与 CSR，按 `SPP` 返回正确特权级 |
+| `kern/process/proc.c` | `int do_yield(void)`、`int do_kill(int pid)` | 保持 `proc.h` 公开签名 |
+| `kern/mm/pmm.c` | `void print_pgdir(void)` | 只读遍历当前页表，不创建或释放映射 |
+
+可以添加文件内 `static` 辅助函数；不得改变其他模块提供的 `do_fork/do_execve/do_wait/do_exit` 语义。
+
+### [SPECIFICATION] 可验证行为
+
+**1. 系统调用分发。** 从 `current->tf->gpr.a0` 读取调用号，先检查表索引是否越界或表项为空；无效调用将 `-E_INVAL` 写回 `gpr.a0`，不得访问表外内存。有效调用把 `a1`～`a5` 按顺序传给对应封装，将封装的有符号返回值写回 `gpr.a0`。`exit/fork/wait/exec/yield/kill/getpid/putc/pgdir` 的行为分别对应现有进程或控制台接口。`fork` 将当前用户栈指针与 TrapFrame 传给 `do_fork(0, …)`；`getpid` 返回当前 PID；`putc` 输出一个字符；`pgdir` 调用页表打印函数。`wait` 的非空退出码地址须允许写，`exec` 的名称和镜像范围须允许读；校验失败返回 `-E_INVAL`，不能调用下层处理函数。
+
+**2. Trap 与异常。** 对用户态 `ecall`，先将 `tf->epc` 加 4，再调用 `syscall()`，确保返回后继续执行 `ecall` 下一条指令。其他用户异常保留现场供诊断，并以 `-E_KILLED` 终止当前进程；不得把所有异常都当成系统调用。保留既有内核态异常和时钟中断的处理路径。`trap()` 临时将 `current->tf` 指向本次现场，分发后恢复旧指针；仅在从用户态返回时检查 `PF_EXITING` 和 `need_resched`，分别执行退出或调度。
+
+**3. 异常返回。** `RESTORE_ALL` 先根据保存的 `sstatus.SPP` 判断返回级别：返回 U 态时向 `sscratch` 写内核栈顶，返回 S 态时保持 `sscratch=0`。随后恢复 `sstatus`、`sepc` 与通用寄存器，最后恢复 `sp` 并执行 `sret`。用户栈不能被误用为内核栈；连续 `ecall` 后寄存器和栈仍需正确。
+
+**4. 进程控制。** `do_yield()` 设置当前进程 `need_resched=1` 并返回 0，实际切换由 Trap 收尾完成。`do_kill(pid)` 在受中断保护的状态更新区查找目标：不存在、`idleproc`、`initproc` 或僵尸目标返回 `-E_INVAL`；已经标记退出返回 `-E_KILLED`；其余目标设置 `PF_EXITING`，若处于可中断等待则唤醒，并返回 0。调用者不得直接释放目标 PCB 或内核栈。
+
+**5. 页表输出。** `print_pgdir()` 从 `satp` 取当前 Sv39 根页表物理地址，逐级遍历有效项，区分下级表与叶项，输出虚拟地址范围、物理地址和权限；正确展示高半区内核虚拟地址与大页叶项。遍历过程中不能分配、修改或释放页表。
+
+**6. 验收。** A 模块独立测试至少覆盖无效调用号、参数顺序、负返回值、用户指针拒绝、`fork` 分发、`kill` 标记及唤醒、`yield`、`pgdir`、连续用户态 `ecall` 与用户异常退出。记录独立验证结果，并明确其不等同于完整 Lab 5 评分；与其余模块联调后再运行 `make grade`，检查 `hello`、`yield`、`badarg`、`exit` 等用户程序。
+
+---
+
 
 
 ## 功能模块二：创建加载首个用户进程

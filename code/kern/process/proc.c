@@ -884,26 +884,8 @@ init_main(void *arg)
 static bool
 wait_status_writable(struct mm_struct *mm, int *code_store)
 {
-    uintptr_t start = (uintptr_t)code_store;
-    if (!user_mem_check(mm, start, sizeof(*code_store), 1))
-    {
-        return 0;
-    }
-    if (mm != NULL)
-    {
-        uintptr_t end = start + sizeof(*code_store);
-        const uint32_t required = PTE_V | PTE_U | PTE_W;
-        // Lab 5 can reserve more stack space than it actually maps.
-        for (uintptr_t addr = ROUNDDOWN(start, PGSIZE); addr < end; addr += PGSIZE)
-        {
-            pte_t *entry = get_pte(mm->pgdir, addr, 0);
-            if (entry == NULL || (*entry & required) != required)
-            {
-                return 0;
-            }
-        }
-    }
-    return 1;
+    //lab5 challenge 2411259: COW pages are logically writable.
+    return user_write_check(mm, (uintptr_t)code_store, sizeof(*code_store));
 }
 
 int

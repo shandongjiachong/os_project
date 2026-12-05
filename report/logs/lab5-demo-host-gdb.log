@@ -1,0 +1,124 @@
+Reading symbols from /home/lab/tools/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64...
+(gdb) set pagination off
+
+(gdb) set confirm off
+
+(gdb) run
+
+Starting program: /home/lab/tools/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64 -machine virt -display none -monitor none -serial file:lab5-demo-console.log -bios default -device loader,file=bin/ucore.img,addr=0x80200000 -s -S
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/x86_64-linux-gnu/libthread_db.so.1".
+[New Thread 0x7ffff77ff6c0 (LWP 482)]
+[New Thread 0x7ffff4dff6c0 (LWP 483)]
+^C
+Thread 1 "qemu-system-ris" received signal SIGINT, Interrupt.
+__syscall_cancel_arch ()
+    at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+⚠️ warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+(gdb) break riscv_cpu_do_interrupt if cs->exception_index == 8 && ((RISCVCPU *)cs)->env.priv == 0 && ((RISCVCPU *)cs)->env.gpr[10] == 18
+
+Breakpoint 1 at 0x55555591d7bc: file /home/lab/tools/qemu-4.1.1/target/riscv/cpu_helper.c, line 507.
+(gdb) set $ebreak = $bpnum
+
+(gdb) continue
+
+Continuing.
+[Switching to Thread 0x7ffff4dff6c0 (LWP 483)]
+
+Thread 3 "qemu-system-ris" hit Breakpoint 1, riscv_cpu_do_interrupt (
+    cs=0x5555564f45f0)
+    at /home/lab/tools/qemu-4.1.1/target/riscv/cpu_helper.c:507
+507	    RISCVCPU *cpu = RISCV_CPU(cs);
+
+(gdb) set $qenv = &((RISCVCPU *)cs)->env
+
+(gdb) set $qresume = $qenv->pc + 4
+
+(gdb) p/x $qenv->pc
+
+$1 = 0x800172
+(gdb) p $qenv->priv
+
+$2 = 0
+(gdb) p cs->exception_index
+
+$3 = 8
+(gdb) bt 3
+
+#0  riscv_cpu_do_interrupt (cs=0x5555564f45f0)
+    at /home/lab/tools/qemu-4.1.1/target/riscv/cpu_helper.c:507
+#1  0x00005555558881e5 in cpu_handle_exception (cpu=0x5555564f45f0,
+    ret=0x7ffff4dfe98c) at /home/lab/tools/qemu-4.1.1/accel/tcg/cpu-exec.c:506
+#2  0x0000555555888874 in cpu_exec (cpu=0x5555564f45f0)
+    at /home/lab/tools/qemu-4.1.1/accel/tcg/cpu-exec.c:712
+(More stack frames follow...)
+(gdb) disable $ebreak
+
+(gdb) continue
+
+Continuing.
+^C
+Thread 1 "qemu-system-ris" received signal SIGINT, Interrupt.
+[Switching to Thread 0x7ffff7afcf00 (LWP 479)]
+__syscall_cancel_arch ()
+    at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+⚠️ warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+(gdb) break helper_sret if env == $qenv && env->sepc == $qresume && env->scause == 8
+
+Breakpoint 2 at 0x55555591bd57: file /home/lab/tools/qemu-4.1.1/target/riscv/op_helper.c, line 76.
+(gdb) set $sbreak = $bpnum
+
+(gdb) continue
+
+Continuing.
+[Switching to Thread 0x7ffff4dff6c0 (LWP 483)]
+
+Thread 3 "qemu-system-ris" hit Breakpoint 2, helper_sret (env=0x5555564fd000,
+    cpu_pc_deb=18446744072637912472)
+    at /home/lab/tools/qemu-4.1.1/target/riscv/op_helper.c:76
+76	    if (!(env->priv >= PRV_S)) {
+
+(gdb) p/x env->sepc
+
+$4 = 0x800176
+(gdb) p env->priv
+
+$5 = 1
+(gdb) p/x env->mstatus
+
+$6 = 0x8000000000046020
+(gdb) p env->gpr[10]
+
+$7 = 2
+(gdb) bt 3
+
+#0  helper_sret (env=0x5555564fd000, cpu_pc_deb=18446744072637912472)
+    at /home/lab/tools/qemu-4.1.1/target/riscv/op_helper.c:76
+#1  0x00007ffff4e00122 in code_gen_buffer ()
+#2  0x00005555558876d0 in cpu_tb_exec (cpu=0x5555564f45f0,
+    itb=0x7ffff4e00040 <code_gen_buffer+19>)
+    at /home/lab/tools/qemu-4.1.1/accel/tcg/cpu-exec.c:173
+(More stack frames follow...)
+(gdb) disable $sbreak
+
+(gdb) continue
+
+Continuing.
+^C
+Thread 1 "qemu-system-ris" received signal SIGINT, Interrupt.
+[Switching to Thread 0x7ffff7afcf00 (LWP 479)]
+__syscall_cancel_arch ()
+    at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+⚠️ warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+(gdb) kill
+
+[Inferior 1 (process 479) killed]
+(gdb) quit

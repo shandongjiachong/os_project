@@ -217,7 +217,7 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
         }
         // Register the VMA first so exit_mmap can undo an incomplete copy.
         insert_vma_struct(to, copy);
-        int ret = copy_range(to->pgdir, from->pgdir, copy->vm_start, copy->vm_end, 0);
+        int ret = copy_range_cow(to->pgdir, from->pgdir, copy->vm_start, copy->vm_end);
         if (ret != 0)
         {
             return ret;
@@ -255,14 +255,101 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
     return 1;
 }
 
+//lab5 challenge 2411259: distinguish a real read-only page from COW.
+int cow_make_writable(struct mm_struct *mm, uintptr_t addr)
+{
+    if (mm == NULL)
+        return -E_INVAL;
+    bool intr_flag;
+    int ret = -E_INVAL;
+    local_intr_save(intr_flag);
+    if (!user_mem_check(mm, addr, 1, 1))
+        goto out;
+    pte_t *entry = get_pte(mm->pgdir, addr, 0);
+    if (entry == NULL || (*entry & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
+        goto out;
+    if (*entry & PTE_W)
+    {
+        ret = 0;
+        goto out;
+    }
+    if (!(*entry & PTE_COW))
+        goto out;
+    struct Page *old = pte2page(*entry);
+    uint32_t perm = (*entry & (PTE_USER | PTE_A | PTE_D)) | PTE_W | PTE_A | PTE_D;
+    if (page_ref(old) == 1)
+    {
+        // The other mappings are gone: restore write permission in place.
+        *entry = pte_create(page2ppn(old), perm);
+        tlb_invalidate(mm->pgdir, addr);
+        ret = 0;
+        goto out;
+    }
+    struct Page *page = alloc_page();
+    if (page == NULL)
+    {
+        ret = -E_NO_MEM;
+        goto out;
+    }
+    memcpy(page2kva(page), page2kva(old), PGSIZE);
+    ret = page_insert(mm->pgdir, page, addr, perm);
+    if (ret != 0)
+        free_page(page);
+out:
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+// Validate existing mappings too: a writable VMA can contain unmapped pages.
+bool user_write_check(struct mm_struct *mm, uintptr_t addr, size_t len)
+{
+    if (!user_mem_check(mm, addr, len, 1))
+        return 0;
+    if (mm == NULL)
+        return 1;
+    for (uintptr_t va = ROUNDDOWN(addr, PGSIZE); va < addr + len; va += PGSIZE)
+    {
+        pte_t *entry = get_pte(mm->pgdir, va, 0);
+        if (entry == NULL || (*entry & (PTE_V | PTE_U)) != (PTE_V | PTE_U) ||
+            !(*entry & (PTE_W | PTE_COW)))
+            return 0;
+    }
+    return 1;
+}
+
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
+    bool intr_flag;
+    bool ok = 0;
+    local_intr_save(intr_flag);
+    if (!user_write_check(mm, (uintptr_t)dst, len))
+        goto out;
+    if (mm == NULL)
     {
-        return 0;
+        memcpy(dst, src, len);
+        ok = 1;
+        goto out;
     }
-    memcpy(dst, src, len);
-    return 1;
+    // Kernel direct mappings bypass user PTE protection: break COW explicitly.
+    while (len != 0)
+    {
+        uintptr_t addr = (uintptr_t)dst;
+        if (cow_make_writable(mm, addr) != 0)
+            goto out;
+        pte_t *entry = get_pte(mm->pgdir, addr, 0);
+        size_t size = PGSIZE - PGOFF(addr);
+        if (size > len)
+            size = len;
+        // Re-read the PTE after COW; never use a cached pre-copy physical page.
+        memcpy((char *)page2kva(pte2page(*entry)) + PGOFF(addr), src, size);
+        src = (const char *)src + size;
+        dst = (char *)dst + size;
+        len -= size;
+    }
+    ok = 1;
+out:
+    local_intr_restore(intr_flag);
+    return ok;
 }
 
 // vmm_init - initialize virtual memory management
@@ -270,6 +357,9 @@ bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 void vmm_init(void)
 {
     check_vmm();
+#ifdef LAB5_COW_TEST
+    check_cow();
+#endif
 }
 
 // check_vmm - check correctness of vmm

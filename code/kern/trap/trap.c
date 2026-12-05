@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <console.h>
 #include <vmm.h>
+#include <pmm.h>
 #include <kdebug.h>
 #include <unistd.h>
 #include <syscall.h>
@@ -135,6 +136,14 @@ void exception_handler(struct trapframe *tf)
     }
     if (!trap_in_kernel(tf))
     {
+        //lab5 challenge 2411259: retry the same store after breaking COW.
+        if (tf->cause == CAUSE_STORE_PAGE_FAULT && current != NULL && current->mm != NULL)
+        {
+            pte_t *entry = get_pte(current->mm->pgdir, tf->tval, 0);
+            if (entry != NULL && (*entry & PTE_COW) &&
+                cow_make_writable(current->mm, tf->tval) == 0)
+                return;
+        }
         print_trapframe(tf);
         // 用户程序发生其他异常时，请求终止当前进程。
         do_exit(-E_KILLED);

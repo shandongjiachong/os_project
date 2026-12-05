@@ -402,6 +402,33 @@ exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     }
 }
 
+//lab5 challenge 2411259: fork shares data pages, with separate page tables.
+int copy_range_cow(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+    bool intr_flag;
+    int ret = 0;
+    local_intr_save(intr_flag);
+    for (uintptr_t addr = start; addr < end; addr += PGSIZE)
+    {
+        pte_t *src = get_pte(from, addr, 0);
+        if (src == NULL || !(*src & PTE_V))
+            continue;
+        uint32_t perm = *src & (PTE_USER | PTE_A | PTE_D | PTE_COW);
+        if (perm & PTE_W)
+            perm = (perm & ~PTE_W) | PTE_COW;
+        ret = page_insert(to, pte2page(*src), addr, perm);
+        if (ret != 0)
+            break;
+        // Publish the child first; a failed mapping leaves the parent intact.
+        *src = pte_create(PTE_ADDR(*src) >> PGSHIFT, perm);
+        tlb_invalidate(from, addr);
+    }
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
 //lab5 function3 2412224 copy_range
 int
 copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
